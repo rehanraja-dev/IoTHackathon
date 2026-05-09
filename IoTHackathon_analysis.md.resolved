@@ -1,0 +1,189 @@
+# IoT Hackathon — Full Codebase Analysis
+
+## 🧭 What This Project Is
+
+**IoT Temperature & Humidity Dashboard** — a full-stack IoT web application that connects a physical **ESP8266 microcontroller** (with a DHT11 sensor and a 16×2 I²C LCD screen) to a **Node.js web server**, enabling real-time environment monitoring with a browser dashboard, remote LCD control, threshold alerting, and optional ML-powered forecasting.
+
+---
+
+## 🏗️ System Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                     HARDWARE LAYER                           │
+│  ┌──────────────┐    ┌──────────┐    ┌────────────────────┐ │
+│  │  DHT11       │───▶│ ESP8266  │───▶│ 16×2 I²C LCD       │ │
+│  │  Temp+Humid  │    │ NodeMCU  │    │ (display messages) │ │
+│  └──────────────┘    └──────────┘    └────────────────────┘ │
+│                           │                                  │
+│        POST /api/sensor   │   GET /api/lcd                   │
+│        every 5 seconds    │   every 5 seconds                │
+└───────────────────────────┼──────────────────────────────────┘
+                            │ HTTPS (WiFiClientSecure)
+┌───────────────────────────▼──────────────────────────────────┐
+│                     BACKEND LAYER                            │
+│                   Node.js + Express.js                       │
+│                   Hosted on Render                           │
+│                                                              │
+│   ┌──────────┐  ┌───────────┐  ┌────────────┐  ┌─────────┐ │
+│   │   Auth   │  │  Sensor   │  │   Alert    │  │   LCD   │ │
+│   │ /api/auth│  │/api/sensor│  │/api/alerts │  │/api/lcd │ │
+│   └──────────┘  └───────────┘  └────────────┘  └─────────┘ │
+│   ┌──────────────────────┐  ┌─────────────────────────────┐ │
+│   │   Predictions        │  │   Device (ESP8266 forecast) │ │
+│   │ /api/predictions     │  │   /api/device/prediction    │ │
+│   └──────────────────────┘  └─────────────────────────────┘ │
+│                                                              │
+│   Real-time push: Socket.IO (sensor:update, alert:update)   │
+│   Storage: JSON flat files (server/db/*.json)               │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ fetch API
+┌──────────────────────────────▼───────────────────────────────┐
+│                     FRONTEND LAYER                           │
+│            HTML + Tailwind CSS + Vanilla JS                  │
+│                                                              │
+│   login.html  ──▶  register.html  ──▶  dashboard.html       │
+│                                         dashboard.js         │
+│    - Live sensor readings (T°C & Humidity %)                 │
+│    - Device online/offline status                            │
+│    - Historical readings table                               │
+│    - LCD message sender                                      │
+│    - Threshold config + alerts list                          │
+│    - ML predictions panel                                    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 📁 Directory Breakdown
+
+| Path | Purpose |
+|------|---------|
+| `server/server.js` | Express app factory + Socket.IO + startup logic |
+| `server/routes/` | Route definitions for all API namespaces |
+| `server/controllers/` | Business logic per domain (auth, sensor, alerts, LCD, ML) |
+| `server/middleware/authMiddleware.js` | Session attach + route-level `requireAuth` guard |
+| `server/services/mlService.js` | External ML API integration (Axios) |
+| `server/utils/fileHandler.js` | JSON read/write helpers |
+| `server/utils/mongoStore.js` | Optional MongoDB adapter (not wired in by default) |
+| `server/db/*.json` | Flat-file "database" (users, sensorData, lcd, alerts, thresholds, predictions) |
+| `public/` | Static frontend served by Express |
+| `public/dashboard.js` | All frontend logic: polling, Socket.IO, forms |
+| `esp8266/*.ino` | Arduino firmware for the physical device |
+| `tests/integration/` | Integration test suite |
+
+---
+
+## 🔑 Key Components Explained
+
+### 1. Authentication (`authController.js`)
+- **Register**: bcrypt-hashes passwords (10 salt rounds), stores in `users.json`, creates session.
+- **Login**: Compares bcrypt hash, creates `req.session.user`.
+- **Session guard**: `requireAuth` middleware protects the `/dashboard` route and certain API routes.
+
+### 2. Sensor Pipeline (`sensorController.js`)
+- ESP8266 POSTs `{ temperature, humidity }` to `/api/sensor` every **5 seconds**.
+- Reading is appended to `sensorData.json`.
+- Fires `sensor:update` **Socket.IO** event → dashboard updates in real time.
+- Calls `evaluateThresholds()` → if out-of-range, records alert + fires `alert:update` Socket.IO event.
+- Device online/offline determined by checking if last reading is within **15 seconds**.
+
+### 3. Alert System (`alertController.js`)
+- User-configurable thresholds: `temperatureHigh`, `temperatureLow`, `humidityHigh`, `humidityLow`.
+- Defaults: Temp 15–35°C | Humidity 30–80%.
+- Every incoming sensor reading is checked server-side; threshold violations are saved to `alerts.json` and pushed via Socket.IO.
+
+### 4. LCD Control (`lcdController.js`)
+- Dashboard user POSTs a message (max 32 chars) to `/api/lcd` (auth-protected).
+- ESP8266 GETs `/api/lcd` every **5 seconds** and displays the message on the physical screen.
+- This creates a **bi-directional** control loop: cloud → device.
+
+### 5. ML Predictions (`mlService.js` + `predictionController.js`)
+- Clicking "Generate Predictions" on the dashboard triggers `POST /api/predictions/train`.
+- Server collects all historical sensor readings and sends them to an **external ML API** (configurable via `ML_API_URL` env var).
+- Designed to work with: Google Colab + ngrok, HuggingFace, local Flask, or AWS SageMaker.
+- Response is stored in `predictions.json` (keeps last 10).
+- ESP8266 polls `GET /api/device/prediction/latest` every **15 seconds** to fetch the latest forecast and display it on the LCD in rotation.
+
+### 6. Real-time Updates (Socket.IO)
+- Dashboard connects to Socket.IO on load.
+- `sensor:update` → instant UI update (no polling lag).
+- `alert:update` → alert panel refreshes automatically.
+- Polling fallback still runs at 5s (sensor) / 10s (history) intervals in case WebSocket is unavailable.
+
+### 7. ESP8266 Firmware (`.ino`)
+The device manages a **rotating LCD display** with 3 screens cycling every 4 seconds:
+- **Screen 0**: Current LCD message from dashboard
+- **Screen 1**: Live temperature & humidity readings
+- **Screen 2**: ML forecast humidity
+
+Timing intervals:
+| Action | Interval |
+|--------|---------|
+| Sensor POST to server | 5s |
+| LCD message fetch | 5s |
+| ML forecast fetch | 15s |
+| LCD screen rotation | 4s |
+
+---
+
+## 💾 Data Storage (JSON Flat Files)
+
+| File | Contents |
+|------|---------|
+| `users.json` | `[{ id, username, password(hashed) }]` |
+| `sensorData.json` | `[{ temperature, humidity, time }]` — grows over time |
+| `lcd.json` | `{ message, updatedAt }` — current LCD message |
+| `thresholds.json` | `{ temperatureHigh, temperatureLow, humidityHigh, humidityLow }` |
+| `alerts.json` | `[{ id, temperature, humidity, messages[], time }]` |
+| `predictions.json` | Last 10 ML prediction records |
+
+> There's also a `mongoStore.js` utility present — a MongoDB-based data store exists in the codebase as an alternative to JSON files but is not wired into the main server (future-proofing or optional upgrade path).
+
+---
+
+## 🌐 API Surface
+
+| Method | Route | Auth | Description |
+|--------|-------|------|-------------|
+| POST | `/api/auth/register` | None | Create account |
+| POST | `/api/auth/login` | None | Login, create session |
+| GET | `/api/auth/logout` | None | Destroy session |
+| GET | `/api/auth/session` | None | Check session status |
+| POST | `/api/sensor` | None | ESP8266 uploads reading |
+| GET | `/api/sensor/latest` | None | Latest reading + device status |
+| GET | `/api/sensor/history` | Auth | All readings (reversed) |
+| GET | `/api/lcd` | None | ESP8266 fetches message |
+| POST | `/api/lcd` | Auth | Dashboard sends message |
+| GET | `/api/alerts/thresholds` | Auth | Get current thresholds |
+| POST | `/api/alerts/thresholds` | Auth | Update thresholds |
+| GET | `/api/alerts` | Auth | Get alert history |
+| POST | `/api/predictions/train` | Auth | Trigger ML prediction |
+| GET | `/api/predictions/forecast` | Auth | Get stored predictions |
+| GET | `/api/device/prediction/latest` | None | ESP8266 fetches forecast |
+
+---
+
+## 🚀 Deployment
+
+- **Platform**: Render (single Express server, `render.yaml` included).
+- **Build command**: `npm install`
+- **Start command**: `npm start`
+- **Live URL in firmware**: `https://iotproject-55dt.onrender.com`
+- **Env vars needed**: `SESSION_SECRET`, optionally `ML_API_URL`, `ML_API_KEY`
+
+---
+
+## 🧪 Testing
+
+Integration test suite in `tests/integration/` covers:
+- User registration + session creation
+- Login, dashboard protection, logout
+- Sensor data storage + history retrieval
+- LCD write protection + public polling
+
+---
+
+## 📌 Summary — What You're Building
+
+> A **beginner-friendly, production-deployed IoT system** where a physical ESP8266 microcontroller continuously reads environmental data and syncs with a cloud Node.js server. Users monitor and control their environment from a web dashboard in real-time using Socket.IO, can send messages to a physical LCD screen remotely, get alerts when conditions exceed safe thresholds, and optionally plug in an ML API to forecast future temperature/humidity values — all stored in simple JSON files, deployed on Render, and accessible from anywhere.

@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: iot-dashboard
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: NODE_ENV
+        value: production
+      - key: MONGODB_URI
+        sync: false          # Set manually in Render dashboard
+      - key: MONGODB_DB_NAME
+        value: iot_dashboard
+      - key: ML_API_URL
+        sync: false          # Set manually — your Colab/ngrok endpoint
